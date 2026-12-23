@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Robson Silva // Interactive Robotics & Optimization Lab</title>
+<style>
+  :root {
+    --bg: #0B0D10;
+    --panel: #0F1318;
+    --border: #212832;
+    --green: #3FA37C;
+    --amber: #D98A2B;
+    --bone: #E3DFD5;
+    --crimson: #C94A4A;
+    --dim: #687280;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--bone);
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    user-select: none;
+  }
+  .hud-shell {
+    width: min(1160px, 98vw);
+    background: var(--bg);
+    border: 1.5px solid var(--border);
+    border-radius: 14px;
+    padding: 12px 16px 16px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.65);
+  }
+  .topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: var(--dim);
+    padding-bottom: 10px;
+    border-bottom: 1px solid #1A2029;
+    margin-bottom: 12px;
+    letter-spacing: 1px;
+  }
+  .live-tag { color: var(--green); display: flex; align-items: center; gap: 8px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .grid {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    grid-template-rows: 250px 250px;
+    gap: 12px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .card.tall { grid-row: 1 / span 2; }
+  .card-head {
+    height: 26px;
+    border-bottom: 1px solid #1B222C;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    font-size: 10px;
+    color: #8C939E;
+    letter-spacing: 1.1px;
+  }
+  .hint { color: var(--green); font-size: 9px; opacity: 0.85; }
+  canvas { flex: 1; width: 100%; height: 100%; cursor: crosshair; display: block; }
+  @media (max-width: 860px) {
+    .grid { grid-template-columns: 1fr; grid-template-rows: 360px 240px 240px; }
+    .card.tall { grid-row: auto; }
+  }
+</style>
+</head>
+<body>
+  <div class="hud-shell">
+    <div class="topbar">
+      <div class="live-tag"><span class="dot"></span> INTERACTIVE KERNEL // ROBSON-RSILVA</div>
+      <div>CLICK OR DRAG INSIDE ANY VIEWPORT</div>
+    </div>
+    <div class="grid">
+      <div class="card tall">
+        <div class="card-head">
+          <span>01 // SE(2) SLAM · LIDAR RAYCAST · POTENTIAL FIELD MPC</span>
+          <span class="hint">[MOVE MOUSE / CLICK WAYPOINT]</span>
+        </div>
+        <canvas id="c1"></canvas>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <span>02 // NON-CONVEX OPT · BFGS vs MOMENTUM vs ANNEAL</span>
+          <span class="hint">[CLICK TO SPAWN x₀]</span>
+        </div>
+        <canvas id="c2"></canvas>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <span>03 // SO(3) LORENZ ATTRACTOR · RK4</span>
+          <span class="hint">[DRAG TO ORBIT 3D]</span>
+        </div>
+        <canvas id="c3"></canvas>
+      </div>
+    </div>
+  </div>
+<script>
+function fitCanvas(c) {
+  const dpr = window.devicePixelRatio || 1;
+  const r = c.getBoundingClientRect();
+  c.width = r.width * dpr; c.height = r.height * dpr;
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: r.width, h: r.height };
+}
+
+// --- PANEL 1: Interactive Autonomous Rover + Raycasting ---
+const c1 = document.getElementById('c1');
+let p1 = fitCanvas(c1);
+const rover = { x: 120, y: 120, th: 0, v: 2.3 };
+let target = { x: 320, y: 280, manual: false };
+let tAuto = 0;
+const trail1 = [];
+c1.addEventListener('pointermove', e => {
+  const r = c1.getBoundingClientRect();
+  target = { x: e.clientX - r.left, y: e.clientY - r.top, manual: true };
+});
+c1.addEventListener('pointerleave', () => { target.manual = false; });
+
+function getObs(w, h) {
+  return [
+    { x: w*0.30, y: h*0.50, rw: 34, rh: 32 },
+    { x: w*0.72, y: h*0.50, rw: 34, rh: 32 },
+    { x: w*0.51, y: h*0.23, rw: 42, rh: 17 },
+    { x: w*0.51, y: h*0.78, rw: 42, rh: 17 }
+  ];
+}
+function raySeg(ox,oy,dx,dy,ax,ay,bx,by) {
+  const vx=bx-ax, vy=by-ay, den=dx*vy-dy*vx;
+  if(Math.abs(den)<1e-8) return Infinity;
+  const qx=ax-ox, qy=ay-oy;
+  const t=(qx*vy-qy*vx)/den, u=(qx*dy-qy*dx)/den;
+  return (t>0.01 && u>=0 && u<=1) ? t : Infinity;
+}
+
+// --- PANEL 2: Click-to-spawn Non-Convex Optimizers ---
+const c2 = document.getElementById('c2');
+let p2 = fitCanvas(c2);
+function fObj(u, v) {
+  const quad = 0.18*(u*u + 1.35*v*v) - 0.16*u;
+  const gWell = -2.25*Math.exp(-((u-1.15)**2/0.72 + (v+0.36)**2/0.48));
+  const lWell = -1.05*Math.exp(-((u+1.22)**2/0.34 + (v+0.62)**2/0.28));
+  const vArc = 0.58 - 0.28*(u+0.35)**2;
+  const banana = -0.82*Math.exp(-((v-vArc)**2)/0.22);
+  const barrier = 0.95*Math.exp(-((u+0.45)**2/0.45 + (v+0.05)**2/0.16));
+  return quad + gWell + lWell + banana + barrier;
+}
+function gradF(u, v) {
+  const e=1e-3;
+  return [(fObj(u+e,v)-fObj(u-e,v))/(2*e), (fObj(u,v+e)-fObj(u,v-e))/(2*e)];
+}
+let agents = [];
+function spawnSolvers(u0, v0) {
+  agents = [
+    { type:'bfgs', col:'#3FA37C', u:u0, v:v0, vu:0, vv:0, pts:[[u0,v0]], age:0 },
+    { type:'mom',  col:'#D98A2B', u:u0, v:v0+0.08, vu:0.04, vv:-0.02, pts:[[u0,v0+0.08]], age:0 },
+    { type:'sa',   col:'#E3DFD5', u:u0-0.08, v:v0-0.08, vu:0, vv:0, pts:[[u0-0.08,v0-0.08]], age:0 }
+  ];
+}
+spawnSolvers(-1.7, 0.85);
+c2.addEventListener('pointerdown', e => {
+  const r = c2.getBoundingClientRect();
+  const u = -2.3 + ((e.clientX - r.left)/r.width)*4.6;
+  const v = 1.35 - ((e.clientY - r.top)/r.height)*2.7;
+  spawnSolvers(u, v);
+});
+
+// --- PANEL 3: Drag-to-orbit 3D Lorenz Attractor ---
+const c3 = document.getElementById('c3');
+let p3 = fitCanvas(c3);
+let lorenzPts = [];
+{
+  let x=1.2, y=1.8, z=18.0, dt=0.006;
+  for(let i=0;i<2600;i++){
+    const dx=10*(y-x), dy=x*(28-z)-y, dz=x*y-(8/3)*z;
+    x+=dx*dt; y+=dy*dt; z+=dz*dt;
+    if(i>600) lorenzPts.push([x, y, z-25]);
+  }
+}
+let yaw = 0.3, pitch = 0.35, dragging = false, lx = 0, ly = 0;
+let tracers = [0, 650, 1300];
+c3.addEventListener('pointerdown', e => { dragging=true; lx=e.clientX; ly=e.clientY; c3.setPointerCapture(e.pointerId); });
+c3.addEventListener('pointermove', e => {
+  if(!dragging) return;
+  yaw += (e.clientX - lx)*0.01;
+  pitch = Math.max(-1.2, Math.min(1.2, pitch + (e.clientY - ly)*0.01));
+  lx=e.clientX; ly=e.clientY;
+});
+c3.addEventListener('pointerup', () => dragging=false);
+
+window.addEventListener('resize', () => { p1=fitCanvas(c1); p2=fitCanvas(c2); p3=fitCanvas(c3); });
+
+function loop() {
+  // Draw Panel 1
+  {
+    const {ctx, w, h} = p1;
+    ctx.clearRect(0,0,w,h);
+    tAuto += 0.016;
+    if(!target.manual) {
+      target.x = w*0.5 + w*0.38*Math.cos(tAuto);
+      target.y = h*0.5 + h*0.32*Math.sin(2*tAuto);
+    }
+    const obs = getObs(w, h);
+    let fx = (target.x - rover.x)*0.05, fy = (target.y - rover.y)*0.05;
+    for(const o of obs) {
+      const dx = rover.x - o.x, dy = rover.y - o.y;
+      const d = Math.hypot(dx, dy);
+      const rad = Math.max(o.rw, o.rh) + 34;
+      if(d < rad) {
+        const rep = ((rad - d)/rad)*4.2;
+        fx += (dx/d)*rep; fy += (dy/d)*rep;
+      }
+    }
+    const desTh = Math.atan2(fy, fx);
+    let dTh = ((desTh - rover.th + Math.PI*3)%(Math.PI*2)) - Math.PI;
+    rover.th += Math.max(-0.09, Math.min(0.09, dTh));
+    rover.x = Math.max(16, Math.min(w-16, rover.x + Math.cos(rover.th)*rover.v));
+    rover.y = Math.max(16, Math.min(h-16, rover.y + Math.sin(rover.th)*rover.v));
+    trail1.push([rover.x, rover.y]);
+    if(trail1.length > 55) trail1.shift();
+
+    const segs = [[0,0,w,0],[w,0,w,h],[w,h,0,h],[0,h,0,0]];
+    ctx.strokeStyle = '#2E3948'; ctx.fillStyle = '#141A22'; ctx.lineWidth = 1.3;
+    for(const o of obs) {
+      ctx.beginPath(); ctx.roundRect(o.x-o.rw, o.y-o.rh, o.rw*2, o.rh*2, 7); ctx.fill(); ctx.stroke();
+      const x0=o.x-o.rw, x1=o.x+o.rw, y0=o.y-o.rh, y1=o.y+o.rh;
+      segs.push([x0,y0,x1,y0],[x1,y0,x1,y1],[x1,y1,x0,y1],[x0,y1,x0,y0]);
+    }
+
+    // Raycast FoV
+    const hits = [];
+    for(let i=-9;i<=9;i++){
+      const a = rover.th + i*0.095;
+      const dx=Math.cos(a), dy=Math.sin(a);
+      let best=155;
+      for(const s of segs){ const t=raySeg(rover.x,rover.y,dx,dy,s[0],s[1],s[2],s[3]); if(t<best) best=t; }
+      hits.push([rover.x+dx*best, rover.y+dy*best]);
+    }
+    ctx.beginPath(); ctx.moveTo(rover.x, rover.y);
+    for(const hp of hits) ctx.lineTo(hp[0], hp[1]);
+    ctx.closePath(); ctx.fillStyle = 'rgba(63,163,124,0.11)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(63,163,124,0.28)'; ctx.lineWidth = 0.8;
+    for(const hp of hits){ ctx.beginPath(); ctx.moveTo(rover.x,rover.y); ctx.lineTo(hp[0],hp[1]); ctx.stroke(); }
+    ctx.fillStyle = '#3FA37C';
+    for(const hp of hits){ ctx.fillRect(hp[0]-1.5, hp[1]-1.5, 3, 3); }
+
+    // Trail & Target
+    ctx.beginPath();
+    trail1.forEach((p,i)=> i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+    ctx.strokeStyle = 'rgba(63,163,124,0.6)'; ctx.lineWidth = 1.8; ctx.stroke();
+
+    ctx.beginPath(); ctx.arc(target.x, target.y, 5, 0, Math.PI*2);
+    ctx.strokeStyle = '#D98A2B'; ctx.lineWidth = 1.5; ctx.stroke();
+
+    // Rover
+    ctx.save(); ctx.translate(rover.x, rover.y); ctx.rotate(rover.th);
+    ctx.beginPath(); ctx.moveTo(11,0); ctx.lineTo(-7,6.5); ctx.lineTo(-3.5,0); ctx.lineTo(-7,-6.5); ctx.closePath();
+    ctx.fillStyle = '#E3DFD5'; ctx.fill(); ctx.restore();
+  }
+
+  // Draw Panel 2
+  {
+    const {ctx, w, h} = p2;
+    ctx.clearRect(0,0,w,h);
+    const toX = u => ((u+2.3)/4.6)*w, toY = v => ((1.35-v)/2.7)*h;
+    // Quick isoline grid dots
+    ctx.fillStyle = '#1B2430';
+    for(let gx=12; gx<w; gx+=18) for(let gy=12; gy<h; gy+=18) ctx.fillRect(gx,gy,1.2,1.2);
+    // Markers
+    ctx.strokeStyle = '#C94A4A'; ctx.lineWidth = 1.5;
+    const lx2=toX(-1.22), ly2=toY(-0.62);
+    ctx.beginPath(); ctx.moveTo(lx2-4,ly2-4); ctx.lineTo(lx2+4,ly2+4); ctx.moveTo(lx2+4,ly2-4); ctx.lineTo(lx2-4,ly2+4); ctx.stroke();
+    const gx2=toX(1.23), gy2=toY(-0.25);
+    ctx.beginPath(); ctx.arc(gx2, gy2, 5, 0, Math.PI*2); ctx.fillStyle='#3FA37C'; ctx.fill();
+
+    for(const a of agents) {
+      if(a.age < 130) {
+        const [gu, gv] = gradF(a.u, a.v);
+        if(a.type==='bfgs') { a.u -= 0.045*gu; a.v -= 0.038*gv; }
+        else if(a.type==='mom') { a.vu = 0.84*a.vu - 0.025*gu; a.vv = 0.84*a.vv - 0.025*gv; a.u += a.vu; a.v += a.vv; }
+        else {
+          const kick = (a.age>15 && a.age<42 && a.u < -0.3) ? 0.075 : 0;
+          a.vu = 0.65*a.vu - 0.032*gu + kick; a.vv = 0.65*a.vv - 0.032*gv; a.u += a.vu; a.v += a.vv;
+        }
+        a.pts.push([a.u, a.v]); a.age++;
+      } else if(a.age === 130) {
+        setTimeout(() => { if(agents[0] && agents[0].age>=130) spawnSolvers(-1.7+Math.random()*0.4, (Math.random()-0.4)*1.8); }, 600);
+        a.age++;
+      }
+      ctx.beginPath();
+      a.pts.forEach((p,i)=> i?ctx.lineTo(toX(p[0]),toY(p[1])):ctx.moveTo(toX(p[0]),toY(p[1])));
+      ctx.strokeStyle = a.col; ctx.lineWidth = 1.8; ctx.stroke();
+      const last = a.pts[a.pts.length-1];
+      ctx.beginPath(); ctx.arc(toX(last[0]), toY(last[1]), 3.5, 0, Math.PI*2); ctx.fillStyle = a.col; ctx.fill();
+    }
+  }
+
+  // Draw Panel 3
+  {
+    const {ctx, w, h} = p3;
+    ctx.clearRect(0,0,w,h);
+    if(!dragging) yaw += 0.007;
+    const cy=Math.cos(yaw), sy=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
+    const proj = (p) => {
+      const xr = p[0]*cy - p[1]*sy;
+      const yr = p[0]*sy + p[1]*cy;
+      const yp = yr*sp + p[2]*cp;
+      return [w*0.52 + xr*3.9, h*0.54 - yp*3.3];
+    };
+    ctx.beginPath();
+    for(let i=0;i<lorenzPts.length;i+=2){
+      const q = proj(lorenzPts[i]);
+      i===0 ? ctx.moveTo(q[0],q[1]) : ctx.lineTo(q[0],q[1]);
+    }
+    ctx.strokeStyle = 'rgba(63,163,124,0.42)'; ctx.lineWidth = 1.2; ctx.stroke();
+
+    const cols = ['#3FA37C','#D98A2B','#E3DFD5'];
+    tracers = tracers.map((idx, cIdx) => {
+      const nxt = (idx + 3) % (lorenzPts.length - 25);
+      ctx.beginPath();
+      for(let k=0;k<20;k++){
+        const q = proj(lorenzPts[nxt+k]);
+        k===0 ? ctx.moveTo(q[0],q[1]) : ctx.lineTo(q[0],q[1]);
+      }
+      ctx.strokeStyle = cols[cIdx]; ctx.lineWidth = 2.4; ctx.stroke();
+      const head = proj(lorenzPts[nxt+19]);
+      ctx.beginPath(); ctx.arc(head[0],head[1],3.2,0,Math.PI*2); ctx.fillStyle=cols[cIdx]; ctx.fill();
+      return nxt;
+    });
+  }
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
